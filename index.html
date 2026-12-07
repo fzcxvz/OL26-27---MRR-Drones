@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MRR | Pilot Network Console</title>
+<style>
+:root { color-scheme: dark; font-family: system-ui, sans-serif; background:#0b1220; color:#e7edf7; }
+body {max-width: 1030px; margin: auto; padding: 22px; }
+h1 {margin-bottom: 4px; font-size: 30px;} p {color:#b4c3d6;} small {color:#9eafc5;}
+.cards {display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:12px; margin:20px 0;}
+.card, .panel {background:#162136; border:1px solid #2e425d; border-radius:14px; padding:16px;}
+.value {font-size:25px; font-weight:700; margin:8px 0;}
+.state {color:#ffcb6b;} .ok {color:#75e0bd;}
+button {background:#274665; color:white; border:1px solid #4b6986; padding:12px 18px; border-radius:10px; cursor:pointer; font:inherit;}
+button:disabled {opacity:.4; cursor:not-allowed;} .danger {background:#9e333d; border-color:#c95365;} .primary {background:#186b59;}
+.controls {display:grid; grid-template-columns:repeat(3,90px); gap:8px; align-items:center; justify-content:center; padding:18px;}
+.controls button {height:60px; font-weight:700;} .controls button:active, .active {background:#1674a9;}
+.row {display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin:12px 0;}
+pre {white-space:pre-wrap; overflow-wrap:anywhere; background:#0b172a; padding:12px; border-radius:10px; max-height:220px; overflow:auto;}
+.notice {border-left:3px solid #f2ad50; padding:10px 16px; background:#33291c; color:#f8e3b2;}
+</style></head>
+<body>
+<h1>MRR Remote Pilot Console</h1><p>Tailscale VPN → RC Pro → local command validator → DJI telemetry</p>
+<div class="notice"><strong>SUPERVISED HARDWARE DEMO: YAW ONLY.</strong> This build can send real yaw commands to an airborne aircraft. A local safety pilot must manually take off, hover, and approve a session on the RC Pro. Forward/sideways/vertical and remote takeoff/landing are disabled. Keep RC ready to override. Never fly solely by this dashboard.</div>
+<div class="cards">
+<div class="card"><small>VPN / service</small><div class="value state" id="network">Connecting…</div><small id="rtt">Round trip: –</small></div>
+<div class="card"><small>DJI aircraft</small><div class="value" id="aircraft">Unknown</div><small id="fc">Flight controller: –</small></div>
+<div class="card"><small>Battery</small><div class="value" id="battery">–</div><small id="batteryAge">Last callback: –</small></div>
+<div class="card"><small>Flight</small><div class="value" id="flying">–</div><small id="flyingAge">Last callback: –</small></div>
+<div class="card"><small>Control mode</small><div class="value" id="mode">–</div><small id="approval">Local approval: –</small></div>
+<div class="card"><small>Pilot session</small><div class="value" id="session">Not claimed</div><small id="sequence">Last command: –</small></div>
+</div>
+<div class="panel"><h2>Session & emergency controls</h2>
+<div class="row"><button id="claim" class="primary">Claim pilot session</button><button id="release">Release</button><button id="stop" class="danger">STOP / REVOKE</button></div>
+<p>After a local pilot manually takes off and establishes a stable hover, tap <strong>AUTHORIZE ONE YAW-ONLY DEMO SESSION</strong> on the RC Pro. Click Claim on the laptop, wait for VS: READY, then hold <strong>Shift + J</strong> or <strong>Shift + L</strong> briefly. Release for neutral; STOP revokes the software session, not a certified aircraft emergency stop.</p>
+</div>
+<div class="panel" style="margin-top:16px"><h2>Yaw-only deadman — Shift + J/L</h2>
+<div class="controls">
+<div></div><button data-key="j">J ↶ LEFT YAW</button><button data-key="l">L ↷ RIGHT YAW</button>
+</div>
+<p id="command">No control input</p>
+</div>
+<h2>Event log</h2><pre id="log"></pre>
+<script>
+let claimed=false, down=new Set(), deadman=false, busy=false, latestStatus=null;
+const $=id=>document.getElementById(id);
+function log(text){ const line=`${new Date().toLocaleTimeString()}  ${text}`; $('log').textContent=(line+'\n'+$('log').textContent).slice(0,6000); }
+async function request(path,data=null){
+ const t=performance.now();
+ try { const r=await fetch('/api/'+path,{method:data===null?'GET':'POST',headers:{'Content-Type':'application/json'},body:data===null?undefined:JSON.stringify(data),cache:'no-store'});
+ const j=await r.json(); return {data:j,elapsed:Math.round(performance.now()-t)};
+ } catch(e){ return {data:{ok:false,message:String(e)},elapsed:null}; }
+}
+function age(n){return n==null?'unavailable':`${Math.round(n/1000)} s`}
+async function refresh(){
+ const {data:s,elapsed}=await request('status'); latestStatus=s;
+ $('network').textContent=s.ok?'Tailnet connected':'Unavailable'; $('network').className='value '+(s.ok?'ok':'state');
+ $('rtt').textContent=`App request: ${elapsed??'–'} ms`;
+ if(s.ok){const t=s.telemetry||{},c=s.control||{};
+ $('aircraft').textContent=t.product_type||'Unavailable'; $('fc').textContent=`Flight controller: ${t.flight_controller_connected??'unknown'}`;
+ $('battery').textContent=t.battery_percent==null?'Unknown':t.battery_percent+'%'; $('batteryAge').textContent='Last callback: '+age(t.battery_age_ms);
+ $('flying').textContent=t.is_flying==null?'Unknown':(t.is_flying?'Flying':'Grounded'); $('flyingAge').textContent='Last callback: '+age(t.flying_age_ms);
+ $('mode').textContent=c.mode||'–'; $('approval').textContent=`Approval: ${c.local_approval?'YES':'NO'} | VS: ${c.virtual_stick_state||'UNKNOWN'} | Yaw left: ${c.yaw_budget_remaining_ms??'?'}ms`;
+ $('session').textContent=c.session_active?'Active':'Not claimed'; $('sequence').textContent=`Last accepted seq: ${c.last_sequence??'–'}`;
+ if(claimed && !c.session_active){claimed=false;down.clear();log('Remote session ended by controller');}
+ } else {claimed=false;down.clear(); log('Status unavailable: '+(s.message||'unknown'));}
+ }
+async function action(path,data){const {data:r}=await request(path,data);log(`${path}: ${r.ok?'OK':'REJECTED'} ${r.message||''}`);return r}
+$('claim').onclick=async()=>{const r=await action('claim',{pilot:'macbook-dashboard'});claimed=!!r.ok;};
+$('release').onclick=async()=>{down.clear();deadman=false;await action('release',{});claimed=false;};
+$('stop').onclick=async()=>{down.clear();deadman=false;await action('stop',{});claimed=false;};
+function isControlKey(k){return ['j','l'].includes(k)}
+document.addEventListener('keydown',e=>{if(e.key==='Shift'){deadman=true;e.preventDefault()};const k=e.key.toLowerCase();if(isControlKey(k)){down.add(k);e.preventDefault()}});
+document.addEventListener('keyup',e=>{if(e.key==='Shift')deadman=false;const k=e.key.toLowerCase();if(isControlKey(k))down.delete(k)});
+window.addEventListener('blur',()=>{down.clear();deadman=false;});
+for(const b of document.querySelectorAll('[data-key]')){const k=b.dataset.key;b.addEventListener('pointerdown',e=>{deadman=true;down.add(k);b.setPointerCapture(e.pointerId)});const off=()=>{down.delete(k);deadman=false};b.addEventListener('pointerup',off);b.addEventListener('pointercancel',off);}
+const axis=(positive,negative)=>(down.has(positive)?1:0)-(down.has(negative)?1:0);
+setInterval(async()=>{
+ if(!claimed||busy)return;
+ busy=true;
+ try {const z=deadman?{forward:0,right:0,up:0,yaw:axis('l','j')}:{forward:0,right:0,up:0,yaw:0};
+ $('command').textContent='Deadman: '+(deadman?'HELD':'RELEASED')+' | '+JSON.stringify(z);
+ const {data:r}=await request('stick',z); if(!r.ok){log('STICK rejected: '+r.message);claimed=false;down.clear();deadman=false;}
+ }finally{busy=false}
+},200);
+setInterval(refresh,1400);refresh();log('Dashboard loaded');
+</script></body></html>
